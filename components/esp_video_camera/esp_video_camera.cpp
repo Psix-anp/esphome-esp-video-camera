@@ -507,20 +507,48 @@ void ESPVideoCamera::loop() {
   }
 }
 
-// Called by the capture task: fallback throttle, PSRAM copy and pending slot.
+// The capture task makes one decision per consumer before any transformation,
+// encoding or API copy. The API/raw cap and JPEG session cap retain independent
+// fractional phase; a one-shot request must not wait for an unrelated cadence.
+ESPVideoCamera::FrameAdmission ESPVideoCamera::admit_frame_(uint32_t timestamp_us) {
+  FrameAdmission admitted{};
+  const float camera_fps = this->max_framerate_.load(std::memory_order_acquire);
+  const bool api_stream = this->stream_requesters_.load(std::memory_order_acquire) != 0;
+  const bool api_single = this->single_requesters_.load(std::memory_order_acquire) != 0;
+  const bool raw_active = this->raw_frame_consumer_active_.load(std::memory_order_acquire);
+  bool camera_due = false;
+  if (api_stream || (raw_active && this->jpeg_admission_active_)) {
+    camera_due = this->frame_cadence_.accept(timestamp_us, camera_fps);
+  } else {
+    this->frame_cadence_.reset();
+  }
+  admitted.api = api_single || (api_stream && camera_due);
+  admitted.raw = raw_active && (!this->jpeg_admission_active_ || camera_due);
+
+  const uint32_t generation = this->jpeg_consumer_generation_.load(std::memory_order_acquire);
+  if (generation != this->jpeg_cadence_generation_) {
+    this->jpeg_frame_cadence_.reset();
+    this->jpeg_cadence_generation_ = generation;
+  }
+  if (this->jpeg_frame_consumer_active_.load(std::memory_order_acquire)) {
+    const float requested = this->jpeg_consumer_max_fps_.load(std::memory_order_acquire);
+    const float jpeg_fps = requested > 0.0f
+        ? (camera_fps > 0.0f ? std::min(camera_fps, requested) : requested)
+        : camera_fps;
+    admitted.jpeg_generation = generation;
+    admitted.jpeg_token = this->jpeg_consumer_token_.load(std::memory_order_acquire);
+    admitted.jpeg = this->jpeg_frame_cadence_.accept(timestamp_us, jpeg_fps) &&
+        generation == this->jpeg_consumer_generation_.load(std::memory_order_acquire);
+  } else {
+    this->jpeg_frame_cadence_.reset();
+  }
+  return admitted;
+}
+
+// Called by the capture task after admission: PSRAM copy and pending slot.
 void ESPVideoCamera::queue_frame_(const uint8_t *data, size_t length) {
   if (length == 0)
     return;
-  if (!this->hardware_framerate_active_.load(std::memory_order_acquire)) {
-    const uint32_t now = millis();
-    const uint32_t min_interval =
-        this->min_interval_ms_.load(std::memory_order_acquire);
-    if (this->last_frame_ms_ != 0 && min_interval > 0 &&
-        (now - this->last_frame_ms_) < min_interval) {
-      return;
-    }
-    this->last_frame_ms_ = now;
-  }
 
   uint8_t *copy = static_cast<uint8_t *>(
       heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -717,13 +745,14 @@ void ESPVideoCamera::loop_direct_capture_() {
   if (buf.index < (uint32_t) this->num_capture_buffers_) {
     const auto *data = static_cast<const uint8_t *>(
         this->capture_buffers_[buf.index].start);
-    const uint32_t timestamp_90khz = static_cast<uint32_t>(
-        (static_cast<uint64_t>(esp_timer_get_time()) * 9ULL) / 100ULL);
-    this->deliver_jpeg_frame_(data, buf.bytesused, timestamp_90khz);
-    if (this->stream_requesters_.load(std::memory_order_acquire) != 0 ||
-        this->single_requesters_.load(std::memory_order_acquire) != 0) {
+    const uint64_t captured_us = static_cast<uint64_t>(esp_timer_get_time());
+    const auto admitted = this->admit_frame_(static_cast<uint32_t>(captured_us));
+    const uint32_t timestamp_90khz = static_cast<uint32_t>((captured_us * 9ULL) / 100ULL);
+    if (admitted.jpeg)
+      this->deliver_jpeg_frame_(data, buf.bytesused, timestamp_90khz,
+                               admitted.jpeg_generation, admitted.jpeg_token);
+    if (admitted.api)
       this->queue_frame_(data, buf.bytesused);
-    }
   }
 
   if (ioctl(this->capture_fd_, VIDIOC_QBUF, &buf) < 0) {
@@ -737,6 +766,9 @@ void ESPVideoCamera::loop_direct_capture_() {
 void ESPVideoCamera::loop_jpeg_pipeline_() {
   // Dequeue one RGB565 frame from the sensor/ISP device. This task blocks on
   // the driver's frame queue and wakes only when a frame is ready.
+#ifdef USE_ESPHOME_VOIP_STACK_VIDEO_DEBUG
+  const uint32_t dq_started_us = micros();
+#endif
   struct v4l2_buffer cap_buf;
   memset(&cap_buf, 0, sizeof(cap_buf));
   cap_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -749,6 +781,35 @@ void ESPVideoCamera::loop_jpeg_pipeline_() {
     this->capture_wanted_.store(false, std::memory_order_release);
     return;
   }
+
+#ifdef USE_ESPHOME_VOIP_STACK_VIDEO_DEBUG
+  const bool debug_jpeg =
+      this->jpeg_frame_consumer_active_.load(std::memory_order_acquire);
+  const uint32_t debug_generation =
+      this->jpeg_debug_generation_.load(std::memory_order_acquire);
+  if (debug_jpeg &&
+      debug_generation != this->jpeg_debug_observed_generation_) {
+    this->jpeg_debug_observed_generation_ = debug_generation;
+    this->jpeg_debug_frames_ = 0;
+    this->jpeg_debug_dqbuf_ = 0;
+    this->jpeg_debug_admitted_ = 0;
+    this->jpeg_debug_cadence_skipped_ = 0;
+    this->jpeg_debug_dq_wait_total_us_ = 0;
+    this->jpeg_debug_dq_wait_max_us_ = 0;
+    this->jpeg_debug_ppa_total_us_ = 0;
+    this->jpeg_debug_encode_total_us_ = 0;
+    this->jpeg_debug_ppa_max_us_ = 0;
+    this->jpeg_debug_encode_max_us_ = 0;
+    this->jpeg_debug_last_log_ms_ = millis();
+  }
+  if (debug_jpeg) {
+    const uint32_t waited_us = micros() - dq_started_us;
+    this->jpeg_debug_dqbuf_++;
+    this->jpeg_debug_dq_wait_total_us_ += waited_us;
+    this->jpeg_debug_dq_wait_max_us_ =
+        std::max(this->jpeg_debug_dq_wait_max_us_, waited_us);
+  }
+#endif
 
   bool raw_requeued = false;
   auto requeue_raw = [&]() -> bool {
@@ -792,9 +853,28 @@ void ESPVideoCamera::loop_jpeg_pipeline_() {
   // no reason to rotate, encode, copy or wake the ESPHome loop without a
   // consumer. Requeue this naturally delivered frame immediately.
   if (!this->has_consumers_()) {
+    this->frame_cadence_.reset();
+    this->jpeg_frame_cadence_.reset();
     requeue_raw();
     return;
   }
+
+  const uint64_t captured_us = static_cast<uint64_t>(esp_timer_get_time());
+  const auto admitted = this->admit_frame_(static_cast<uint32_t>(captured_us));
+  const uint32_t timestamp_90khz = static_cast<uint32_t>((captured_us * 9ULL) / 100ULL);
+  // Reject before a raw callback, PPA or JPEG can borrow this MMAP buffer.
+  if (!admitted.api && !admitted.raw && !admitted.jpeg) {
+#ifdef USE_ESPHOME_VOIP_STACK_VIDEO_DEBUG
+    if (debug_jpeg)
+      this->jpeg_debug_cadence_skipped_++;
+#endif
+    requeue_raw();
+    return;
+  }
+#ifdef USE_ESPHOME_VOIP_STACK_VIDEO_DEBUG
+  if (debug_jpeg)
+    this->jpeg_debug_admitted_++;
+#endif
 
   const auto &raw_buffer = this->capture_buffers_[cap_buf.index];
   const bool raw_warming_up =
@@ -802,10 +882,7 @@ void ESPVideoCamera::loop_jpeg_pipeline_() {
       static_cast<int32_t>(millis() - this->raw_warmup_until_ms_) < 0;
   RawVideoFrameConsumer *raw_consumer =
       this->raw_frame_consumer_.load(std::memory_order_acquire);
-  if (!raw_warming_up && raw_consumer != nullptr &&
-      this->raw_frame_consumer_active_.load(std::memory_order_acquire)) {
-    const uint32_t timestamp_90khz = static_cast<uint32_t>(
-        (static_cast<uint64_t>(esp_timer_get_time()) * 9ULL) / 100ULL);
+  if (!raw_warming_up && raw_consumer != nullptr && admitted.raw) {
     // The consumer is synchronous, so the sensor MMAP buffer remains owned by
     // this task until its codec/PPA work finishes. Camera JPEG rotation and
     // scaling are a separate consumer-specific path below.
@@ -820,31 +897,11 @@ void ESPVideoCamera::loop_jpeg_pipeline_() {
 
   // A raw consumer drives capture directly. Do not run the camera PPA or
   // hardware JPEG encoder when no ESPHome camera requester needs an image.
-  const bool jpeg_wanted =
-      this->stream_requesters_.load(std::memory_order_acquire) != 0 ||
-      this->single_requesters_.load(std::memory_order_acquire) != 0 ||
-      this->jpeg_frame_consumer_active_.load(std::memory_order_acquire);
+  const bool jpeg_wanted = admitted.api || admitted.jpeg;
   if (this->is_raw_csi_ || !jpeg_wanted) {
     requeue_raw();
     return;
   }
-
-#ifdef USE_ESPHOME_VOIP_STACK_VIDEO_DEBUG
-  const bool debug_jpeg =
-      this->jpeg_frame_consumer_active_.load(std::memory_order_acquire);
-  const uint32_t debug_generation =
-      this->jpeg_debug_generation_.load(std::memory_order_acquire);
-  if (debug_jpeg &&
-      debug_generation != this->jpeg_debug_observed_generation_) {
-    this->jpeg_debug_observed_generation_ = debug_generation;
-    this->jpeg_debug_frames_ = 0;
-    this->jpeg_debug_ppa_total_us_ = 0;
-    this->jpeg_debug_encode_total_us_ = 0;
-    this->jpeg_debug_ppa_max_us_ = 0;
-    this->jpeg_debug_encode_max_us_ = 0;
-    this->jpeg_debug_last_log_ms_ = millis();
-  }
-#endif
 
   const uint8_t *jpeg_input =
       static_cast<const uint8_t *>(raw_buffer.start);
@@ -974,14 +1031,21 @@ void ESPVideoCamera::loop_jpeg_pipeline_() {
       ESP_LOGI(
           TAG,
           "Camera JPEG hardware: frames=%u ppa_avg=%uus ppa_max=%uus "
-          "encode_avg=%uus encode_max=%uus",
+          "encode_avg=%uus encode_max=%uus dq=%u admitted=%u "
+          "cadence_skipped=%u dq_wait_avg=%uus dq_wait_max=%uus",
           (unsigned) this->jpeg_debug_frames_,
           (unsigned) (this->jpeg_debug_ppa_total_us_ /
                       std::max<uint32_t>(1, this->jpeg_debug_frames_)),
           (unsigned) this->jpeg_debug_ppa_max_us_,
           (unsigned) (this->jpeg_debug_encode_total_us_ /
                       std::max<uint32_t>(1, this->jpeg_debug_frames_)),
-          (unsigned) this->jpeg_debug_encode_max_us_);
+          (unsigned) this->jpeg_debug_encode_max_us_,
+          (unsigned) this->jpeg_debug_dqbuf_,
+          (unsigned) this->jpeg_debug_admitted_,
+          (unsigned) this->jpeg_debug_cadence_skipped_,
+          (unsigned) (this->jpeg_debug_dq_wait_total_us_ /
+                      std::max<uint32_t>(1, this->jpeg_debug_dqbuf_)),
+          (unsigned) this->jpeg_debug_dq_wait_max_us_);
     }
   }
 #endif
@@ -998,13 +1062,11 @@ void ESPVideoCamera::loop_jpeg_pipeline_() {
   }
   const auto *jpeg_data =
       static_cast<const uint8_t *>(this->jpeg_out_buffer_.start);
-  const uint32_t timestamp_90khz = static_cast<uint32_t>(
-      (static_cast<uint64_t>(esp_timer_get_time()) * 9ULL) / 100ULL);
-  this->deliver_jpeg_frame_(jpeg_data, jpeg_buf.bytesused, timestamp_90khz);
-  if (this->stream_requesters_.load(std::memory_order_acquire) != 0 ||
-      this->single_requesters_.load(std::memory_order_acquire) != 0) {
+  if (admitted.jpeg)
+    this->deliver_jpeg_frame_(jpeg_data, jpeg_buf.bytesused, timestamp_90khz,
+                             admitted.jpeg_generation, admitted.jpeg_token);
+  if (admitted.api)
     this->queue_frame_(jpeg_data, jpeg_buf.bytesused);
-  }
 }
 
 void ESPVideoCamera::deliver_raw_frame_(
@@ -1024,14 +1086,17 @@ void ESPVideoCamera::deliver_raw_frame_(
 }
 
 void ESPVideoCamera::deliver_jpeg_frame_(const uint8_t *data, size_t size,
-                                         uint32_t timestamp_90khz) {
+                                         uint32_t timestamp_90khz,
+                                         uint32_t generation,
+                                         uint32_t consumer_token) {
   JpegFrameConsumer *consumer =
       this->jpeg_frame_consumer_.load(std::memory_order_acquire);
   if (consumer == nullptr ||
-      !this->jpeg_frame_consumer_active_.load(std::memory_order_acquire)) {
+      !this->jpeg_frame_consumer_active_.load(std::memory_order_acquire) ||
+      generation != this->jpeg_consumer_generation_.load(std::memory_order_acquire)) {
     return;
   }
-  consumer->consume_jpeg_frame(JpegFrame{data, size, timestamp_90khz});
+  consumer->consume_jpeg_frame(JpegFrame{data, size, timestamp_90khz, consumer_token});
 }
 
 camera::CameraImageReader *ESPVideoCamera::create_image_reader() { return new ESPVideoCameraImageReader(); }
@@ -1107,12 +1172,16 @@ bool ESPVideoCamera::register_jpeg_frame_consumer(
 }
 
 bool ESPVideoCamera::start_jpeg_frame_consumer(
-    JpegFrameConsumer *consumer) {
-  if (consumer == nullptr ||
+    JpegFrameConsumer *consumer, float max_fps, uint32_t token) {
+  if (consumer == nullptr || !std::isfinite(max_fps) || max_fps < 0.0f ||
       this->jpeg_frame_consumer_.load(std::memory_order_acquire) != consumer ||
       this->is_raw_csi_) {
     return false;
   }
+  this->jpeg_frame_consumer_active_.store(false, std::memory_order_release);
+  this->jpeg_consumer_max_fps_.store(max_fps, std::memory_order_release);
+  this->jpeg_consumer_token_.store(token, std::memory_order_release);
+  this->jpeg_consumer_generation_.fetch_add(1, std::memory_order_acq_rel);
 #ifdef USE_ESPHOME_VOIP_STACK_VIDEO_DEBUG
   this->jpeg_debug_generation_.fetch_add(1, std::memory_order_acq_rel);
 #endif
@@ -1128,6 +1197,7 @@ void ESPVideoCamera::stop_jpeg_frame_consumer(
     return;
   }
   this->jpeg_frame_consumer_active_.store(false, std::memory_order_release);
+  this->jpeg_consumer_generation_.fetch_add(1, std::memory_order_acq_rel);
 #ifdef USE_ESPHOME_VOIP_STACK_VIDEO_DEBUG
   this->jpeg_debug_generation_.fetch_add(1, std::memory_order_acq_rel);
 #endif
@@ -1263,6 +1333,9 @@ bool ESPVideoCamera::configure_capture_format_(uint32_t pixelformat) {
 }
 
 bool ESPVideoCamera::configure_capture_framerate_() {
+  // Admission belongs to the HW JPEG device even if rate negotiation fails.
+  // The capture task caps consumers independently when V4L2 cannot enforce it.
+  this->jpeg_admission_active_ = this->is_hw_jpeg_ && !this->is_raw_csi_;
   struct v4l2_streamparm parm {};
   parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   if (ioctl(this->capture_fd_, VIDIOC_G_PARM, &parm) < 0) {
@@ -1284,20 +1357,24 @@ bool ESPVideoCamera::configure_capture_framerate_() {
   }
   const uint32_t source_fps = this->native_capture_fps_;
 
-  uint32_t target_fps = static_cast<uint32_t>(
-      std::floor(this->max_framerate_.load(std::memory_order_acquire)));
-  target_fps = std::clamp<uint32_t>(target_fps, 1, source_fps);
-  while (target_fps > 1 && source_fps % target_fps != 0)
-    target_fps--;
+  const bool native_jpeg_clock = this->jpeg_admission_active_;
+  uint32_t target_fps = source_fps;
+  if (!native_jpeg_clock) {
+    target_fps = static_cast<uint32_t>(
+        std::floor(this->max_framerate_.load(std::memory_order_acquire)));
+    target_fps = std::clamp<uint32_t>(target_fps, 1, source_fps);
+    while (target_fps > 1 && source_fps % target_fps != 0)
+      target_fps--;
+  }
 
   if (target_fps == reported_fps) {
     ESP_LOGI(TAG, "Capture framerate: %u fps", (unsigned) reported_fps);
     return true;
   }
 
-  // esp_video's CSI implementation requires numerator=1 and an integer divisor
-  // of the sensor rate. It then skips frames in the ISR, so DQBUF remains
-  // event-driven and PPA/JPEG only process frames that can actually be used.
+  // esp_video's divisor advances only while capture buffers are available.
+  // HW JPEG therefore keeps the native clock and admits before processing.
+  // Dedicated raw CSI retains its existing integer device-rate policy.
   capture.timeperframe.numerator = 1;
   capture.timeperframe.denominator = target_fps;
   if (ioctl(this->capture_fd_, VIDIOC_S_PARM, &parm) < 0) {
@@ -1316,8 +1393,10 @@ bool ESPVideoCamera::configure_capture_framerate_() {
     ESP_LOGI(TAG, "Capture framerate: %u fps (source %u fps)",
              (unsigned) actual_fps,
              (unsigned) source_fps);
-    if (actual_fps <= target_fps)
+    if (actual_fps <= target_fps &&
+        (!native_jpeg_clock || actual_fps == source_fps)) {
       return true;
+    }
   }
   ESP_LOGW(TAG, "capture framerate could not be confirmed; using software throttle");
   return false;
@@ -1546,7 +1625,8 @@ bool ESPVideoCamera::start_capture_() {
       return false;
     if (this->is_hw_jpeg_)
       this->startup_frames_remaining_ = STARTUP_FRAME_COUNT;
-    this->last_frame_ms_ = 0;
+    this->frame_cadence_.reset();
+    this->jpeg_frame_cadence_.reset();
     return true;
   }
   if (this->capture_fd_ >= 0 || this->jpeg_fd_ >= 0 ||
@@ -1560,7 +1640,6 @@ bool ESPVideoCamera::start_capture_() {
     }
   }
 
-  this->hardware_framerate_active_.store(false, std::memory_order_release);
   bool ok = (this->is_hw_jpeg_ || this->is_raw_csi_)
                 ? this->start_jpeg_pipeline_()
                 : this->start_direct_capture_();
@@ -1573,7 +1652,8 @@ bool ESPVideoCamera::start_capture_() {
   this->streaming_ = true;
   if (this->is_hw_jpeg_)
     this->startup_frames_remaining_ = STARTUP_FRAME_COUNT;
-  this->last_frame_ms_ = 0;
+  this->frame_cadence_.reset();
+  this->jpeg_frame_cadence_.reset();
   return true;
 }
 
@@ -1596,8 +1676,7 @@ bool ESPVideoCamera::resume_capture_() {
   }
 
   if (this->is_hw_jpeg_ || this->is_raw_csi_) {
-    this->hardware_framerate_active_.store(
-        this->configure_capture_framerate_(), std::memory_order_release);
+    this->configure_capture_framerate_();
   }
 
   // Espressif's V4L2 buffer-sequence contract queues the same prepared MMAP
@@ -1724,8 +1803,7 @@ bool ESPVideoCamera::start_jpeg_pipeline_() {
           : V4L2_PIX_FMT_RGB565;
   if (!this->configure_capture_format_(capture_format))
     return false;
-  this->hardware_framerate_active_.store(
-      this->configure_capture_framerate_(), std::memory_order_release);
+  this->configure_capture_framerate_();
   if (!this->setup_capture_buffers_())
     return false;
   if (this->is_hw_jpeg_ && !this->setup_rotation_())

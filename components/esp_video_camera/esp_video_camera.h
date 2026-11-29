@@ -10,6 +10,7 @@
 
 #include "driver/gpio.h"
 #include "driver/ppa.h"
+#include "frame_cadence.h"
 
 #include <atomic>
 #include <memory>
@@ -66,6 +67,8 @@ struct JpegFrame {
   const uint8_t *data{nullptr};
   size_t size{0};
   uint32_t timestamp_90khz{0};
+  // Opaque session token supplied by the registered consumer at start.
+  uint32_t consumer_token{0};
 };
 
 class JpegFrameConsumer {
@@ -140,9 +143,6 @@ class ESPVideoCamera : public camera::Camera {
   void set_rotation(uint16_t rotation) { this->rotation_degrees_ = rotation; }
   void set_max_framerate(float fps) {
     this->max_framerate_.store(fps, std::memory_order_release);
-    this->min_interval_ms_.store(
-        (fps > 0.0f) ? (uint32_t) (1000.0f / fps) : 0,
-        std::memory_order_release);
   }
 
   // Runtime settings from HA/web are stored atomically and applied by the
@@ -166,14 +166,7 @@ class ESPVideoCamera : public camera::Camera {
   }
   void set_runtime_max_fps(float fps) {
     this->max_framerate_.store(fps, std::memory_order_release);
-    this->min_interval_ms_.store(
-        (fps > 0.0f) ? (uint32_t) (1000.0f / fps) : 0,
-        std::memory_order_release);
-    // Runtime changes cannot reprogram an already-streaming CSI device here.
-    // Use the frame-driven gate for the current session; resume_capture_()
-    // reapplies S_PARM before the next STREAMON without reallocating buffers.
-    this->hardware_framerate_active_.store(false,
-                                           std::memory_order_release);
+    // Capture-task admission observes this value on the next frame.
   }
 
   // camera::Camera -------------------------------------------------------------
@@ -188,7 +181,9 @@ class ESPVideoCamera : public camera::Camera {
   bool start_raw_frame_consumer(RawVideoFrameConsumer *consumer);
   void stop_raw_frame_consumer(RawVideoFrameConsumer *consumer);
   bool register_jpeg_frame_consumer(JpegFrameConsumer *consumer);
-  bool start_jpeg_frame_consumer(JpegFrameConsumer *consumer);
+  // Zero inherits the camera cap. Admission stays capture-task-owned.
+  bool start_jpeg_frame_consumer(JpegFrameConsumer *consumer,
+                                 float max_fps = 0.0f, uint32_t token = 0);
   void stop_jpeg_frame_consumer(JpegFrameConsumer *consumer);
 
  protected:
@@ -207,7 +202,7 @@ class ESPVideoCamera : public camera::Camera {
   // mutex-protected pending slot and loop() alone notifies API listeners.
   static void capture_task_trampoline(void *param);
   void capture_task_run_();
-  // Copy a completed JPEG to PSRAM and publish it to the pending slot.
+  // Copy an admitted JPEG to PSRAM and publish it to the pending slot.
   void queue_frame_(const uint8_t *data, size_t length);
   // Deliver from loop(); CameraImage takes ownership of the allocation.
   void deliver_frame_owned_(uint8_t *data, size_t length,
@@ -228,7 +223,8 @@ class ESPVideoCamera : public camera::Camera {
                           uint32_t timestamp_90khz,
                           uint16_t rotation_degrees);
   void deliver_jpeg_frame_(const uint8_t *data, size_t size,
-                           uint32_t timestamp_90khz);
+                           uint32_t timestamp_90khz, uint32_t generation,
+                           uint32_t consumer_token);
   // Direct path: a source that already delivers JPEG/MJPEG (USB-UVC / device).
   bool start_direct_capture_();
   void loop_direct_capture_();
@@ -250,10 +246,23 @@ class ESPVideoCamera : public camera::Camera {
   int jpeg_quality_{10};
   uint16_t rotation_degrees_{0};
   std::atomic<float> max_framerate_{10.0f};
-  std::atomic<uint32_t> min_interval_ms_{100};
   uint32_t native_capture_fps_{0};
-  uint32_t last_frame_ms_{0};
-  std::atomic<bool> hardware_framerate_active_{false};
+  // Only the capture task selects and advances this admission policy.
+  bool jpeg_admission_active_{false};
+  FrameCadence frame_cadence_{};
+  FrameCadence jpeg_frame_cadence_{};
+  std::atomic<float> jpeg_consumer_max_fps_{0.0f};
+  std::atomic<uint32_t> jpeg_consumer_generation_{0};
+  std::atomic<uint32_t> jpeg_consumer_token_{0};
+  uint32_t jpeg_cadence_generation_{0};
+  struct FrameAdmission {
+    bool api{false};
+    bool raw{false};
+    bool jpeg{false};
+    uint32_t jpeg_generation{0};
+    uint32_t jpeg_token{0};
+  };
+  FrameAdmission admit_frame_(uint32_t timestamp_us);
 
   // Consumers (bit masks indexed by camera::CameraRequester)
   std::vector<camera::CameraListener *> listeners_;
@@ -274,6 +283,11 @@ class ESPVideoCamera : public camera::Camera {
   std::atomic<uint32_t> jpeg_debug_generation_{0};
   uint32_t jpeg_debug_observed_generation_{0};
   uint32_t jpeg_debug_frames_{0};
+  uint32_t jpeg_debug_dqbuf_{0};
+  uint32_t jpeg_debug_admitted_{0};
+  uint32_t jpeg_debug_cadence_skipped_{0};
+  uint64_t jpeg_debug_dq_wait_total_us_{0};
+  uint32_t jpeg_debug_dq_wait_max_us_{0};
   uint64_t jpeg_debug_ppa_total_us_{0};
   uint64_t jpeg_debug_encode_total_us_{0};
   uint32_t jpeg_debug_ppa_max_us_{0};

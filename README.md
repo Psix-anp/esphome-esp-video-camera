@@ -122,6 +122,31 @@ restarts streaming without reallocating them or polling the main loop.
 
 ---
 
+## Consumer frame budgets
+
+The capture task admits work separately for the ESPHome API/raw stream and the
+registered encoded JPEG consumer. A JPEG consumer starts with
+`start_jpeg_frame_consumer(consumer, max_fps, token)`. Zero `max_fps` inherits the
+camera cap; a positive value is capped by `max_framerate`. Existing one-argument
+callers keep their behavior. The optional token is echoed in `JpegFrame` so a
+consumer can reject callbacks from a previous session under its own lifecycle
+lock. Frame bytes remain borrowed only for the synchronous callback.
+
+For a camera capped at 10 FPS and a sole JPEG consumer negotiated at 5 FPS,
+frames rejected by that consumer do not run PPA or hardware JPEG encoding. If
+an API stream also requires 10 FPS, its frames still run and only the JPEG
+consumer's admitted frames reach its callback. A one-shot API image bypasses
+stream cadence without advancing the JPEG consumer's phase. Raw CSI keeps its
+existing device-rate policy; raw delivery from the hardware JPEG pipeline keeps
+the camera cap and does not force unnecessary JPEG encoding.
+
+The direct JPEG/UVC path uses the same fractional `FrameCadence` as hardware
+JPEG admission before an API copy or encoded callback. This preserves a 15 FPS
+software budget from 20 available FPS instead of rounding the gate down to 10 FPS.
+The existing device-rate configuration can impose a lower input rate. Runtime
+cap changes and consumer restarts begin a fresh phase; counter wrap and slow
+sources remain supported. These are admission limits, not throughput claims.
+
 ## Requirements
 
 * ESP32-P4 with a MIPI-CSI sensor supported by `esp_cam_sensor`
@@ -207,7 +232,7 @@ esp_video_camera:
 | `resolution` | `auto` | `auto`, an alias (`QVGA`/`VGA`/`480P`/`720P`/`1080P`) or `WIDTHxHEIGHT`. Best-effort: the sensor must actually support the mode, see "Sensor modes". |
 | `jpeg_quality` | `10` | 1..63 (`V4L2_CID_JPEG_COMPRESSION_QUALITY`). |
 | `rotation` | `0` | `0`, `90`, `180` or `270` degrees clockwise. Hardware PPA; MIPI-CSI JPEG path only. |
-| `max_framerate` | `10` | Programs V4L2 frame skipping when supported. If the source cannot apply it, ESPHome API frames use a software throttle while borrowed consumers retain the sensor frame rate. |
+| `max_framerate` | `10` | Capture-task admission limits API/raw frames and encoded JPEG consumers before processing. Direct JPEG paths preserve fractional cadence; one-shot images bypass stream limits. |
 | `buffer_count` | `3` | Number of queued V4L2 capture buffers. Use `2` to reduce capture memory while retaining double buffering. |
 | `enable_xclk` | `false` | Generate the sensor XCLK with LEDC before init. Not needed for modules with their own crystal. |
 | `xclk_pin` | `36` | Only used when `enable_xclk: true`. |
@@ -376,10 +401,17 @@ callback delivery but do not wait for a callback already running on the capture
 task. The consumer object and any callback-owned state must remain valid until
 that in-flight callback has returned.
 
-`max_framerate` throttles only frames copied to the ESPHome camera API. Borrowed
-consumers receive every sensor frame. A JPEG consumer therefore keeps the
-hardware encoder running at the sensor rate even when no Home Assistant camera
-listener is active.
+The capture task selects API/raw and encoded-JPEG admission before PPA or
+encoding. The API/raw stream uses the camera limit; the JPEG consumer can
+request a lower independent limit. Work is skipped when no consumer needs it.
+Both cadence phases retain fractional timing without a catch-up burst after
+a pause. See Consumer frame budgets above for one-shot and session behavior.
+
+This adds scalar cadence state, not another image buffer, task or mutex.
+The hardware-JPEG input keeps its native V4L2 rate when available. Dedicated
+raw CSI retains its device-rate policy. Direct JPEG/MJPEG also uses fractional
+software admission, but its existing driver-rate configuration can limit the
+available input further. Software admission cannot create missing frames.
 
 Registration and activation are separate: register a stable consumer object
 once, then use `start_raw_frame_consumer()` / `stop_raw_frame_consumer()` or
