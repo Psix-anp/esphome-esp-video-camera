@@ -142,7 +142,8 @@ the camera cap and does not force unnecessary JPEG encoding.
 
 The direct JPEG/UVC path uses the same fractional `FrameCadence` as hardware
 JPEG admission before an API copy or encoded callback. This preserves a 15 FPS
-budget from 20 FPS input instead of rounding the output down to 10 FPS. Runtime
+software budget from 20 available FPS instead of rounding the gate down to 10 FPS.
+The existing device-rate configuration can impose a lower input rate. Runtime
 cap changes and consumer restarts begin a fresh phase; counter wrap and slow
 sources remain supported. These are admission limits, not throughput claims.
 
@@ -400,18 +401,17 @@ callback delivery but do not wait for a callback already running on the capture
 task. The consumer object and any callback-owned state must remain valid until
 that in-flight callback has returned.
 
-Hardware-JPEG devices use one capture-task-owned admission cadence before raw
-callbacks, PPA rotation and JPEG encoding. The V4L2 input keeps its native rate
-when available. Rejected frames return directly to capture without rotation,
-encoding or an image copy. Borrowed consumers and the ESPHome camera API share
-that decision; fractional frame rates retain phase without a catch-up burst
-after a pause.
+The capture task selects API/raw and encoded-JPEG admission before PPA or
+encoding. The API/raw stream uses the camera limit; the JPEG consumer can
+request a lower independent limit. Work is skipped when no consumer needs it.
+Both cadence phases retain fractional timing without a catch-up burst after
+a pause. See Consumer frame budgets above for one-shot and session behavior.
 
 This adds scalar cadence state, not another image buffer, task or mutex.
-The capture source can still run faster than `max_framerate`; skipped frames
-are not processed by PPA/JPEG. Dedicated raw CSI and direct JPEG/MJPEG retain
-their existing device-rate and API-throttle behavior. If native rate negotiation
-fails, hardware-JPEG consumers still share the available input admission cap.
+The hardware-JPEG input keeps its native V4L2 rate when available. Dedicated
+raw CSI retains its device-rate policy. Direct JPEG/MJPEG also uses fractional
+software admission, but its existing driver-rate configuration can limit the
+available input further. Software admission cannot create missing frames.
 
 Registration and activation are separate: register a stable consumer object
 once, then use `start_raw_frame_consumer()` / `stop_raw_frame_consumer()` or
