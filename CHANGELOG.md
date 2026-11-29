@@ -5,16 +5,18 @@ to this repository, not to the upstream pull request.
 
 ## Unreleased
 
-### Shared hardware-JPEG frame cadence
+### Camera consumer frame admission
 
 * Admit hardware-JPEG frames once, on the existing capture task, before raw
-  callbacks, PPA rotation and hardware JPEG encoding. Every consumer, including
-  the ESPHome camera API, uses that decision without a second throttle.
+  callbacks, PPA rotation and hardware JPEG encoding. API/raw and encoded JPEG
+  consumers use independent frame budgets on the same capture owner.
 * Keep the native V4L2 capture rate for this path and apply the requested
   `max_framerate` at admission. Fractional rates, timestamp wrap, runtime rate
   changes and resuming after a pause retain a bounded phase without catch-up
   bursts. Failed rate negotiation still leaves the shared admission cap active.
-* Preserve dedicated raw CSI and direct JPEG/MJPEG behavior. The change adds
+* Preserve dedicated raw CSI behavior and fractional direct JPEG/MJPEG limits.
+  Consumer session tokens prevent a replaced session from accepting old frames.
+  The change adds
   scalar cadence state and optional debug counters, with no additional image
   buffer, task, mutex or per-rejected-frame copy.
 * Host tests exercise production methods with controlled V4L2/PPA behavior,
@@ -48,7 +50,7 @@ to this repository, not to the upstream pull request.
   timers.
 * Dedicated raw CSI uses `VIDIOC_S_PARM` hardware frame skipping when
   supported. Hardware-JPEG devices use the shared admission cadence described
-  above; direct JPEG/MJPEG retains the existing API throttle.
+  above; direct JPEG/MJPEG uses fractional admission before copies and callbacks.
 * Per-frame ISP/IPA debug telemetry is clamped to warnings through ESP-IDF's
   linked-list tag-level filter.
 

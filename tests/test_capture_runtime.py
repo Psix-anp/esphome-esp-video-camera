@@ -36,25 +36,25 @@ def camera_binary(tmp_path_factory, request):
         "loop_jpeg_pipeline_",
         "loop_direct_capture_",
         "queue_frame_",
+        "admit_frame_",
         "has_consumers_",
         "deliver_raw_frame_",
         "deliver_jpeg_frame_",
         "stop_raw_frame_consumer",
+        "start_jpeg_frame_consumer",
         "stop_jpeg_frame_consumer",
     )
     methods = [method(source, name) for name in names]
     declarations = "\n".join(
         body[: body.index("{")].replace("ESPVideoCamera::", "").strip() + ";"
         for body in methods
+        if "ESPVideoCamera::admit_frame_(" not in body
     )
     state = header[
         header.index("  std::atomic<float> max_framerate_") : header.index(
             "  // Consumers"
         )
     ]
-    # Permit the same production-method oracle on the pre-admission baseline.
-    if "jpeg_admission_active_" not in state:
-        state += "\n bool jpeg_admission_active_=false;\n"
     enumeration = (
         block(header, "enum class CaptureRateMode") + ";"
         if "enum class CaptureRateMode" in header
@@ -83,7 +83,7 @@ def camera_binary(tmp_path_factory, request):
     configure = (
         "cam.capture_rate_mode_ = cam.configure_capture_framerate_();"
         if "CaptureRateMode" in enumeration
-        else "cam.hardware_framerate_active_.store(cam.configure_capture_framerate_());"
+        else "hardware_rate_confirmed=cam.configure_capture_framerate_();"
     )
     code = (
         r"""
@@ -159,7 +159,7 @@ namespace esphome::esp_video_camera {
         + types
         + r"""
 struct RawCounter:RawVideoFrameConsumer {unsigned count=0;void consume_raw_video_frame(const RawVideoFrame&)override{++count;}};
-struct JpegCounter:JpegFrameConsumer {unsigned count=0;void consume_jpeg_frame(const JpegFrame&)override{++count;}};
+struct JpegCounter:JpegFrameConsumer {unsigned count=0;uint32_t token=0,timestamp=0;void consume_jpeg_frame(const JpegFrame&frame)override{++count;token=frame.consumer_token;timestamp=frame.timestamp_90khz;}};
 class ESPVideoCamera {
  public:
 """
@@ -202,11 +202,75 @@ class ESPVideoCamera {
 }
 using namespace esphome::esp_video_camera;
 int main(int argc,char**argv){
- assert(argc==2);const std::string scenario=argv[1];ESPVideoCamera cam;RawCounter raw;JpegCounter jpeg;
+ assert(argc==2);const std::string scenario=argv[1];ESPVideoCamera cam;RawCounter raw;JpegCounter jpeg;bool hardware_rate_confirmed=false;
  cam.jpeg_frame_consumer_=&jpeg;cam.jpeg_frame_consumer_active_=true;
 """
         + configure
         + r"""
+
+ if(scenario=="consumer-rate"||scenario=="consumer-rate-shared"){
+  const bool shared=scenario=="consumer-rate-shared";dev.ppa_us=0;
+  assert(cam.start_jpeg_frame_consumer(&jpeg,5,91));cam.stream_requesters_=shared?1:0;
+  for(unsigned i=0;i<=500;++i){clock_us=uint64_t(i)*20000;cam.loop_jpeg_pipeline_();}
+  assert(jpeg.count==51&&jpeg.token==91&&jpeg.timestamp==900000);
+  assert(dev.ppa==(shared?101U:51U)&&dev.jpeg==(shared?101U:51U));
+  assert(image_allocations==(shared?101U:0U)&&dev.raw_qbuf==501&&!dev.raw_owned);
+  std::cout<<"{\"ppa\":"<<dev.ppa<<",\"jpeg\":"<<dev.jpeg<<",\"consumer\":"<<jpeg.count<<",\"api\":"<<image_allocations<<"}";return 0;
+ }
+ if(scenario=="consumer-raw-shared"){
+  dev.ppa_us=0;assert(cam.start_jpeg_frame_consumer(&jpeg,5,1));
+  cam.raw_frame_consumer_=&raw;cam.raw_frame_consumer_active_=true;
+  for(unsigned i=0;i<=50;++i){clock_us=uint64_t(i)*20000;cam.loop_jpeg_pipeline_();}
+  assert(raw.count==11&&jpeg.count==6&&dev.ppa==6&&dev.jpeg==6&&image_allocations==0&&dev.raw_qbuf==51);return 0;
+ }
+ if(scenario=="consumer-single"){
+  dev.ppa_us=0;assert(cam.start_jpeg_frame_consumer(&jpeg,5,1));
+  clock_us=0;cam.loop_jpeg_pipeline_();cam.single_requesters_=2;
+  clock_us=20000;cam.loop_jpeg_pipeline_();
+  assert(jpeg.count==1&&dev.ppa==2&&dev.jpeg==2&&image_allocations==1&&cam.single_requesters_==0&&cam.pending_requesters_==2);
+  clock_us=200000;cam.loop_jpeg_pipeline_();assert(jpeg.count==2&&dev.ppa==3&&image_allocations==1);return 0;
+ }
+ if(scenario=="consumer-restart-during-ppa"){
+  dev.ppa_us=0;assert(cam.start_jpeg_frame_consumer(&jpeg,5,1));
+  dev.on_ppa_done=[&]{cam.stop_jpeg_frame_consumer(&jpeg);assert(cam.start_jpeg_frame_consumer(&jpeg,5,2));};
+  clock_us=0;cam.loop_jpeg_pipeline_();assert(jpeg.count==0&&dev.ppa==1&&dev.jpeg==1);
+  dev.on_ppa_done={};clock_us=20000;cam.loop_jpeg_pipeline_();assert(jpeg.count==1&&jpeg.token==2);
+  clock_us=40000;cam.loop_jpeg_pipeline_();assert(jpeg.count==1&&dev.ppa==2&&dev.raw_qbuf==3);return 0;
+ }
+ if(scenario=="consumer-runtime-cap"){
+  dev.ppa_us=0;assert(cam.start_jpeg_frame_consumer(&jpeg,8,1));
+  clock_us=0;cam.loop_jpeg_pipeline_();clock_us=100000;cam.loop_jpeg_pipeline_();assert(jpeg.count==1);
+  cam.set_runtime_max_fps(4);clock_us=120000;cam.loop_jpeg_pipeline_();assert(jpeg.count==2);
+  clock_us=245000;cam.loop_jpeg_pipeline_();assert(jpeg.count==2);
+  clock_us=370000;cam.loop_jpeg_pipeline_();assert(jpeg.count==3);
+  cam.stop_jpeg_frame_consumer(&jpeg);assert(cam.start_jpeg_frame_consumer(&jpeg,2,2));
+  clock_us=390000;cam.loop_jpeg_pipeline_();assert(jpeg.count==4&&jpeg.token==2);
+  clock_us=640000;cam.loop_jpeg_pipeline_();assert(jpeg.count==4);
+  clock_us=890000;cam.loop_jpeg_pipeline_();assert(jpeg.count==5);return 0;
+ }
+ if(scenario=="direct-fractional"||scenario=="direct-fractional-wrap"){
+  cam.is_hw_jpeg_=false;cam.jpeg_admission_active_=false;cam.stream_requesters_=1;dev.raw_bytes=3;
+  cam.set_runtime_max_fps(15);assert(cam.start_jpeg_frame_consumer(&jpeg,15,1));
+  const uint64_t base=scenario=="direct-fractional-wrap"?uint64_t(UINT32_MAX)-12345:1000;
+  for(unsigned i=0;i<=200;++i){clock_us=base+uint64_t(i)*50000;cam.loop_direct_capture_();}
+  assert(jpeg.count==150&&image_allocations==150&&dev.raw_qbuf==201&&dev.ppa==0&&dev.jpeg==0);
+  std::cout<<"{\"source\":201,\"consumer\":"<<jpeg.count<<",\"api\":"<<image_allocations<<"}";return 0;
+ }
+ if(scenario=="direct-single"){
+  cam.is_hw_jpeg_=false;cam.jpeg_admission_active_=false;cam.stream_requesters_=1;dev.raw_bytes=3;
+  assert(cam.start_jpeg_frame_consumer(&jpeg,5,1));clock_us=0;cam.loop_direct_capture_();cam.single_requesters_=2;
+  clock_us=20000;cam.loop_direct_capture_();assert(jpeg.count==1&&image_allocations==2&&cam.pending_requesters_==3&&cam.single_requesters_==0);
+  clock_us=100000;cam.loop_direct_capture_();assert(jpeg.count==1&&image_allocations==3);return 0;
+ }
+ if(scenario=="direct-slow-source"){
+  cam.is_hw_jpeg_=false;cam.jpeg_admission_active_=false;cam.stream_requesters_=1;dev.raw_bytes=3;cam.set_runtime_max_fps(15);
+  for(unsigned i=0;i<10;++i){clock_us=uint64_t(i)*200000;cam.loop_direct_capture_();}
+  assert(jpeg.count==10&&image_allocations==10&&dev.raw_qbuf==10);return 0;
+ }
+ if(scenario=="consumer-invalid-cap"){
+  assert(!cam.start_jpeg_frame_consumer(&jpeg,-1,1));assert(!cam.start_jpeg_frame_consumer(&jpeg,NAN,1));
+  assert(!cam.start_jpeg_frame_consumer(&jpeg,INFINITY,1));assert(cam.start_jpeg_frame_consumer(&jpeg,0,1));return 0;
+ }
  if(scenario=="native-rate"){assert(dev.reported_fps==50&&"HW JPEG must retain the native source clock");return 0;}
  if(scenario=="raw-rate"){cam.is_hw_jpeg_=false;cam.is_raw_csi_=true;dev.reported_fps=50;"""
         + configure
@@ -242,7 +306,7 @@ int main(int argc,char**argv){
 """
         + configure
         + r"""
-  assert(cam.jpeg_admission_active_&&!cam.hardware_framerate_active_);
+  assert(cam.jpeg_admission_active_&&!hardware_rate_confirmed);
   if(!unknown)assert(dev.last_set_fps==50);
   cam.raw_frame_consumer_=&raw;cam.raw_frame_consumer_active_=true;
   const bool mixed=scenario.find("raw-only")==std::string::npos;
@@ -264,9 +328,9 @@ int main(int argc,char**argv){
  if(scenario=="ppa-error") {dev.ppa_fail=true;cam.loop_jpeg_pipeline_();assert(dev.raw_qbuf==1&&dev.ppa==1&&dev.jpeg==0);return 0;}
  if(scenario=="empty-frame"){dev.raw_bytes=0;cam.loop_jpeg_pipeline_();assert(dev.raw_qbuf==1&&dev.ppa==0&&dev.jpeg==0&&jpeg.count==0);return 0;}
  if(scenario=="direct"){
-  cam.is_hw_jpeg_=false;cam.jpeg_admission_active_=false;cam.hardware_framerate_active_=false;cam.stream_requesters_=1;dev.raw_bytes=3;
+  cam.is_hw_jpeg_=false;cam.jpeg_admission_active_=false;cam.stream_requesters_=1;dev.raw_bytes=3;
   for(unsigned t:{1000U,51000U,101000U}){clock_us=t;cam.loop_direct_capture_();}
-  assert(jpeg.count==3&&image_allocations==2&&dev.raw_qbuf==3&&dev.ppa==0&&dev.jpeg==0);return 0;
+  assert(jpeg.count==2&&image_allocations==2&&dev.raw_qbuf==3&&dev.ppa==0&&dev.jpeg==0);return 0;
  }
  if(scenario=="dedicated-raw"){
   cam.is_hw_jpeg_=false;cam.is_raw_csi_=true;cam.jpeg_admission_active_=false;cam.jpeg_frame_consumer_active_=false;cam.raw_frame_consumer_=&raw;cam.raw_frame_consumer_active_=true;
@@ -341,6 +405,17 @@ int main(int argc,char**argv){
 @pytest.mark.parametrize(
     "scenario",
     [
+        "consumer-rate",
+        "consumer-rate-shared",
+        "consumer-raw-shared",
+        "consumer-single",
+        "consumer-restart-during-ppa",
+        "consumer-runtime-cap",
+        "direct-fractional",
+        "direct-fractional-wrap",
+        "direct-single",
+        "direct-slow-source",
+        "consumer-invalid-cap",
         "native-rate",
         "raw-rate",
         "unknown-rate",
