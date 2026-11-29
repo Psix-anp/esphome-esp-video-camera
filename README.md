@@ -127,7 +127,7 @@ restarts streaming without reallocating them or polling the main loop.
 * ESP32-P4 with a MIPI-CSI sensor supported by `esp_cam_sensor`
   (auto-detected: SC202CS, OV5647, SC2336), or a USB-UVC camera.
 * External PSRAM for the JPEG handoff copy.
-* ESP-IDF **≥ 5.4** (required by `esp_video` 2.4.1).
+* ESP-IDF **≥ 5.4** (required by the pinned official `esp_video` source).
 * **The `esp-idf` toolchain — this is mandatory**, see below.
 
 ### `esp32: toolchain: esp-idf` is required
@@ -413,8 +413,12 @@ Verified working: sensor detected over SCCB, IPA tuning loaded, ISP streaming
 (AE converging), JPEG frames delivered over the ESPHome API (e.g. 800x800 →
 ~21.7 KB), camera entity visible in Home Assistant, no watchdog resets.
 
-The current dependency graph uses the published `esp_video` 2.4.1 component,
-`esp_cam_sensor` 2.4.x, `esp_ipa` 2.3.x and compatible `esp_h264` 1.3.x.
+The camera stack uses the official `esp-video-components` source at
+[`79ae6117`](https://github.com/espressif/esp-video-components/commit/79ae6117e58e0cf831c8e96820af72e877b5fb82),
+which fixes CSI format selection on pre-v3 ESP32-P4 chips with ESP-IDF 5.5.6
+or later. Its manifest selects `esp_cam_sensor` 2.6.x, `esp_ipa` 2.4.x and
+`usb_host_uvc` 2.6.x. This dependency update has not been separately qualified
+on hardware.
 
 ---
 
@@ -428,10 +432,10 @@ The current dependency graph uses the published `esp_video` 2.4.1 component,
   decode. If something else in your firmware decodes JPEG in hardware (an image
   component, a display pipeline), the two contend for the same device.
 * **JPEG/MJPEG output only.** There is no H.264 path in this camera component.
-  Direct JPEG/MJPEG builds satisfy esp_video's inactive H.264 manifest edge
-  with an empty local component, so `esp_h264` is neither downloaded nor
-  compiled. Raw CSI integrations do not install that stub and can resolve the
-  real codec from their separate encoder component.
+  The official customized-codec option disables the default `esp_h264`
+  dependency for every capture path, without installing an empty component.
+  Integrations that encode raw CSI frames as H.264 must declare their own
+  compatible `esp_h264` dependency in the encoder component.
 * **`resolution:` cannot conjure modes** the sensor driver was not compiled with
   — see "Sensor modes".
 * **Only three MIPI sensors are auto-detected** (SC202CS, OV5647, SC2336); that
